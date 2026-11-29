@@ -683,8 +683,11 @@ one does, and the importer never needs to know the result rules. `tests/it/match
 by feeding a preview straight back into `POST .../matches` and asserting a 201; that test is the seam
 that fails if the importer ever starts emitting something the policy rejects.
 
-**Why a sidecar.** tabletopleague.com is client-rendered Next.js: fetching a match page from the
-backend returns the JS bundle and no data, so a real browser has to render it. That browser is
+**Why a sidecar.** tabletopleague.com's match pages are only finished once a browser has run them —
+they stream in behind placeholders and render the date client-side — so a real browser has to render
+one. A quiet network is not proof it has finished (a CPU-starved host pauses mid-render for long
+enough to look idle), so `scrapeOne` waits for the rendered page and throws on an incomplete match
+rather than returning it; don't relax either check. That browser is
 `tools/tabletopleague-scraper/server.mjs` — a Node/Playwright HTTP wrapper around the same
 `scrapeOne` the CLI uses, so there is no second extractor to keep in step. The backend reaches it
 with a plain HTTP client at `SCRAPER_BASE_URL`. It is *not* in the backend's own image, since running

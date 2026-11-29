@@ -29,13 +29,20 @@ const KNOWN_ZONES: &[(&str, &str)] = &[
     ("WEST", "Europe/Lisbon"),
 ];
 
-/// The detail page's shape (`"17 Aug 2026, 22:00"`) and the list page's, should
-/// it ever reach here (`"Aug 17, 2026 · 10:00 PM"`).
+/// The detail page's shape in a European browser (`"17 Aug 2026, 22:00"`) and in
+/// the `en-US` one the sidecar's container runs (`"Nov 14, 2026, 11:38 PM"`) --
+/// the source formats the date client-side, so it follows the browser's locale.
+/// Last is the list page's, should it ever reach here
+/// (`"Aug 17, 2026 · 10:00 PM"`).
 ///
 /// chrono has no `d`/`MMM` pattern language, so these are `strftime` forms:
 /// `%e` is a space-padded day, which `trim`ming the parsed text makes equivalent
 /// to Java's `d`, and `%l` is the space-padded 12-hour clock.
-const PATTERNS: &[&str] = &["%e %b %Y, %H:%M", "%b %e, %Y · %l:%M %p"];
+const PATTERNS: &[&str] = &[
+    "%e %b %Y, %H:%M",
+    "%b %e, %Y, %l:%M %p",
+    "%b %e, %Y · %l:%M %p",
+];
 
 /// A trailing `AM`/`PM` is part of the time, not a zone.
 const MERIDIEMS: &[&str] = &["AM", "PM"];
@@ -123,6 +130,28 @@ mod tests {
         assert_eq!(
             parse(Some("17 Aug 2026, 22:00 UTC")),
             Some(instant("2026-08-17T22:00:00Z"))
+        );
+    }
+
+    /// What the deployed sidecar actually renders: its container browser is
+    /// `en-US` in UTC. Captured from a live scrape.
+    #[test]
+    fn parses_the_containers_us_style_timestamp() {
+        assert_eq!(
+            parse(Some("Nov 14, 2026, 11:38 PM UTC")),
+            Some(instant("2026-11-14T23:38:00Z"))
+        );
+    }
+
+    #[test]
+    fn parses_a_us_style_single_digit_day_and_hour_around_midnight() {
+        assert_eq!(
+            parse(Some("Nov 7, 2026, 6:05 AM UTC")),
+            Some(instant("2026-11-07T06:05:00Z"))
+        );
+        assert_eq!(
+            parse(Some("Nov 7, 2026, 12:05 AM UTC")),
+            Some(instant("2026-11-07T00:05:00Z"))
         );
     }
 

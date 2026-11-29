@@ -19,9 +19,15 @@ one piece this repo's backend depends on at runtime: see [Server mode](#server-m
 
 ## Why a headless browser, not `curl`
 
-Both pages are client-rendered Next.js: the raw HTML has no match data in it, only the JS bundle. A
-plain HTTP fetch gets you nothing. These scripts use Playwright (Chromium) to actually render the
-page and read the DOM once React has populated it.
+The pages are Next.js and only finished once a browser has run them. A match detail page is streamed
+in pieces behind placeholders, and parts of it (the date) are rendered client-side only. These
+scripts use Playwright (Chromium) to actually render the page and read the DOM.
+
+A quiet network does not mean the page is finished: on a CPU-starved host the browser pauses long
+enough part-way through to look idle. So `scrapeOne` also waits until the streaming placeholders are
+gone and the date and match cards are there, then checks that both players, their picks and as many
+games as the score implies were read. Anything less is an error (`502` from the server), never a
+partial match. In `--from-list` mode such a match is listed under `failed` and the batch carries on.
 
 ## Why two scripts instead of one
 

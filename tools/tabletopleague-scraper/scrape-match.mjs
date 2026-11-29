@@ -115,18 +115,16 @@ function extractMatchDetail() {
   const leftoverParts = [];
   for (const part of breadcrumbParts) {
     if (/^BO\d+$/i.test(part)) seriesFormat = part;
-    else if (/draft/i.test(part)) draftType = part;
+    // "arsenal draft (3/5/2)", "Conquest - Best 2 of 3 (2/4/2)": the format's name
+    // varies between tournaments, the trailing counts don't.
+    else if (/draft|\(\d+\/\d+\/\d+\)$/i.test(part)) draftType = part;
+    // The date is recognised by its shape, never by position. It follows the browser's
+    // locale: "17 Aug 2026, 22:00 CEST", or "Aug 17, 2026, 8:00 PM UTC" in the container.
+    else if (/\b\d{4},?\s+\d{1,2}:\d{2}/.test(part)) playedAtRaw = part;
     else leftoverParts.push(part);
   }
-  // Whatever's left: the date (always last, has a day-month-year shape) and, optionally,
-  // a round/group name ahead of it.
-  if (leftoverParts.length > 0) {
-    playedAtRaw = leftoverParts[leftoverParts.length - 1];
-    if (leftoverParts.length > 1) {
-      // roundName is everything before the date, joined back in case it itself had "•" in it
-      var roundName = leftoverParts.slice(0, -1).join(" ");
-    }
-  }
+  // Whatever's left is the round/group name, joined back since it may span several parts.
+  const roundName = leftoverParts.join(" ") || null;
 
   // --- Summary card: player names, seed labels, score, H2H ---
   const summaryCard = cards[0] ?? null;
@@ -270,7 +268,7 @@ function extractMatchDetail() {
     status,
     competitionName,
     competitionUrl,
-    roundName: typeof roundName === "string" ? roundName : null,
+    roundName,
     seriesFormat,
     draftType,
     playedAtRaw,
@@ -299,13 +297,79 @@ function extractMatchDetail() {
 }
 
 /**
+ * Runs inside the page: true once the match has finished rendering. A quiet network
+ * (`politeGoto`) does not imply that. The source streams the match in behind
+ * placeholders and fills the date in client-side, and a slow CPU pauses long enough
+ * part-way through to look idle.
+ */
+function isMatchPageRendered() {
+  if (document.readyState !== "complete") return false;
+  // React streaming leftovers: boundaries not yet filled, segments not yet moved into place.
+  if (document.querySelector('template[id^="B:"], div[hidden][id^="S:"]')) return false;
+  // Until the client renders the date, an aria-busy placeholder stands in for it.
+  const header = document.querySelector("h1.font-display")?.closest(".min-w-0.w-full");
+  if (!header || header.querySelector('[aria-busy="true"]')) return false;
+  const cards = Array.from(document.querySelectorAll('[data-slot="card"]'));
+  const hasDraft = cards.some(
+    (c) => c.querySelector('[data-slot="card-title"]')?.textContent.trim() === "Draft Details",
+  );
+  return hasDraft && cards.some((c) => /HP:\s*-?\d+/.test(c.textContent));
+}
+
+/**
+ * What is missing or doubled in an extracted match, as readable phrases -- empty when
+ * it is whole. The extractor returns nulls and empty lists rather than throwing, so
+ * without this a half-read page would pass for a successful scrape.
+ */
+export function matchProblems({ sideA, sideB, games }) {
+  const problems = [];
+  for (const [name, side] of [["side A", sideA], ["side B", sideB]]) {
+    if (!side.playerLabel) problems.push(`${name} has no player name`);
+    if (side.picks.length === 0) problems.push(`${name} has no picks`);
+  }
+  if (sideA.score === null || sideB.score === null) {
+    problems.push("the score is missing");
+  } else if (games.length === 0 || games.length !== sideA.score + sideB.score) {
+    problems.push(`${games.length} games read for a ${sideA.score}-${sideB.score} score`);
+  }
+  return problems;
+}
+
+/**
+ * Time allowed for one scrape. Kept under the backend's 90s `SCRAPE_TIMEOUT`, so a
+ * page that never finishes is reported as this script's own error rather than as an
+ * unreachable scraper.
+ */
+const SCRAPE_BUDGET_MS = 75_000;
+
+/**
  * Scrapes one match detail page with an already-open Playwright page. Exported so
  * `server.mjs` can drive it request-by-request against a long-lived browser instead
  * of launching one per scrape; `run()` below is still the CLI's own caller.
+ *
+ * Throws rather than returning a partial match.
  */
 export async function scrapeOne(page, url) {
+  const deadline = Date.now() + SCRAPE_BUDGET_MS;
   await politeGoto(page, url);
+  try {
+    await page.waitForFunction(isMatchPageRendered, null, {
+      // Never 0, which Playwright reads as "no timeout".
+      timeout: Math.max(deadline - Date.now(), 1),
+      polling: 250,
+    });
+  } catch (err) {
+    if (err.name !== "TimeoutError") throw err;
+    throw new Error(
+      "the match page did not finish rendering in time " +
+        "(an overloaded scraper host, an unfinished match, or changed page markup)",
+    );
+  }
   const data = await page.evaluate(extractMatchDetail);
+  const problems = matchProblems(data);
+  if (problems.length > 0) {
+    throw new Error(`incomplete match: ${problems.join(", ")}`);
+  }
   return { matchId: matchIdFromUrl(url), sourceUrl: url, ...data };
 }
 
@@ -337,9 +401,16 @@ async function run() {
 
       console.log(`Fetching detail for ${urls.length} matches from ${listPath}`);
       const results = [];
+      const failed = [];
       for (const [i, url] of urls.entries()) {
         console.log(`  [${i + 1}/${urls.length}] ${url}`);
-        results.push(await scrapeOne(page, url));
+        // One unreadable match must not cost the rest of the batch.
+        try {
+          results.push(await scrapeOne(page, url));
+        } catch (err) {
+          console.error(`    failed: ${err.message}`);
+          failed.push({ url, error: err.message });
+        }
         if (i < urls.length - 1) await sleep(Number(args.delayMs));
       }
 
@@ -349,8 +420,9 @@ async function run() {
         sourceList: listPath,
         matchCount: results.length,
         matches: results,
+        failed,
       });
-      console.log(`\nWrote ${results.length} match details to ${outPath}`);
+      console.log(`\nWrote ${results.length} match details to ${outPath} (${failed.length} failed)`);
     } else {
       const result = await scrapeOne(page, singleUrl);
       if (args.out) {
