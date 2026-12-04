@@ -92,7 +92,14 @@ jobs:
           # Pinned to the workspace's `sqlx` (Cargo.lock): another CLI version
           # may write the metadata differently and fail a current `.sqlx/`.
           cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
-          cargo sqlx prepare --workspace --check -- --all-targets
+          if ! cargo sqlx prepare --workspace --check -- --all-targets; then
+            # `--check` names a file hash and nothing else. Regenerate and show
+            # what moved, so the fix can be read off the log.
+            cargo sqlx prepare --workspace -- --all-targets
+            git status --short -- .sqlx
+            git diff -- .sqlx
+            exit 1
+          fi
 
       # Integration tests need a Docker daemon, which GitHub-hosted runners
       # have preinstalled.
