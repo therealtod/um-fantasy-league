@@ -27,8 +27,25 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Every step compiles against the committed query metadata, never a live
-      # database -- the same way the release build does.
+      # database -- the same way the release build does. The one exception is
+      # the metadata check, which exists to compare the two.
       SQLX_OFFLINE: "true"
+    services:
+      # Only the metadata check reads this; integration tests start their own
+      # Postgres through Testcontainers. Same major version as docker-compose.yml.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: umfl
+          POSTGRES_USER: umfl
+          POSTGRES_PASSWORD: umfl
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U umfl -d umfl"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v5
 
@@ -51,14 +68,31 @@ jobs:
       # Editing a query and forgetting to re-run `cargo sqlx prepare` still
       # compiles locally (a live DATABASE_URL is there) and breaks the image
       # build -- see AGENTS.md.
-      - name: Check the offline query metadata is current
+      #
+      # `prepare --check` re-derives the metadata from a live database and
+      # diffs it against the committed `.sqlx/`, so this step -- and only this
+      # one -- gets the `postgres` service above, migrated by the same Flyway
+      # image every environment applies. Schema only: `db/seed` is data, and
+      # query metadata is derived from the schema alone.
+      - name: Migrate the metadata database
         run: |
-          if [ -d .sqlx ]; then
-            cargo install sqlx-cli --locked --no-default-features --features postgres,rustls
-            cargo sqlx prepare --workspace --check -- --all-targets
-          else
-            echo "No .sqlx/ yet -- no compile-time-checked queries in the tree."
-          fi
+          docker build -q -t umfl-migrator -f ../db/Dockerfile ../db
+          docker run --rm --network host \
+            -e FLYWAY_URL=jdbc:postgresql://localhost:5432/umfl \
+            -e FLYWAY_USER=umfl -e FLYWAY_PASSWORD=umfl \
+            -e FLYWAY_LOCATIONS=filesystem:/flyway/sql/migration \
+            -e FLYWAY_CONNECT_RETRIES=10 \
+            umfl-migrator
+
+      - name: Check the offline query metadata is current
+        env:
+          DATABASE_URL: postgres://umfl:umfl@localhost:5432/umfl
+          SQLX_OFFLINE: "false"
+        run: |
+          # Pinned to the workspace's `sqlx` (Cargo.lock): another CLI version
+          # may write the metadata differently and fail a current `.sqlx/`.
+          cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
+          cargo sqlx prepare --workspace --check -- --all-targets
 
       # Integration tests need a Docker daemon, which GitHub-hosted runners
       # have preinstalled.

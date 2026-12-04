@@ -847,7 +847,9 @@ The root compose file's `flyway` uses both locations; the prod one uses `db/migr
 
 GitHub Actions. `.github/workflows/backend-ci.yml` is the backend merge gate: `cargo fmt --all
 --check`, `cargo clippy --workspace --all-targets -- -D warnings`, a check that the committed `.sqlx/`
-query metadata is current, then `cargo test --workspace` (Testcontainers included —
+query metadata is current (`cargo sqlx prepare --check` against a `postgres` service container the job
+migrates with the `db/Dockerfile` image, schema only — the check diffs against a live database, so it
+cannot run offline like every other step), then `cargo test --workspace` (Testcontainers included —
 GitHub-hosted runners have Docker preinstalled) on PRs and pushes to non-`master` branches.
 `.github/workflows/backend-deploy.yml` re-runs that test suite, then on a green push to `master`
 builds and pushes `ghcr.io/<owner>/umfl-backend-rs:{sha,latest}` from `backend-rs/Dockerfile` *and*
