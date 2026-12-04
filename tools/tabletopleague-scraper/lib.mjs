@@ -70,8 +70,9 @@ export async function launchBrowser({ headful = false } = {}) {
 }
 
 /** Navigate and give the page's entrance animations a moment to settle before reading the DOM. */
-export async function politeGoto(page, url) {
-  await page.goto(url, { waitUntil: "networkidle", timeout: 60_000 });
+export async function politeGoto(page, url, { timeout = 60_000 } = {}) {
+  // A caller with a deadline of its own passes what is left of it; never past 60s.
+  await page.goto(url, { waitUntil: "networkidle", timeout: Math.min(timeout, 60_000) });
   await page.waitForTimeout(500);
 }
 

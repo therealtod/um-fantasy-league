@@ -297,18 +297,26 @@ function extractMatchDetail() {
 }
 
 /**
- * Runs inside the page: true once the match has finished rendering. A quiet network
+ * Runs inside the page: true once the page has stopped arriving. A quiet network
  * (`politeGoto`) does not imply that. The source streams the match in behind
  * placeholders and fills the date in client-side, and a slow CPU pauses long enough
  * part-way through to look idle.
+ *
+ * Deliberately says nothing about *what* arrived: a page that has finished but lacks
+ * a draft or a game should fail fast, naming what is missing (`matchProblems`), not
+ * sit out the whole budget as if it were still loading.
  */
-function isMatchPageRendered() {
+function isMatchPageStreamed() {
   if (document.readyState !== "complete") return false;
   // React streaming leftovers: boundaries not yet filled, segments not yet moved into place.
   if (document.querySelector('template[id^="B:"], div[hidden][id^="S:"]')) return false;
   // Until the client renders the date, an aria-busy placeholder stands in for it.
   const header = document.querySelector("h1.font-display")?.closest(".min-w-0.w-full");
-  if (!header || header.querySelector('[aria-busy="true"]')) return false;
+  return !!header && !header.querySelector('[aria-busy="true"]');
+}
+
+/** Runs inside the page: true once the draft and at least one game are on it. */
+function hasMatchContent() {
   const cards = Array.from(document.querySelectorAll('[data-slot="card"]'));
   const hasDraft = cards.some(
     (c) => c.querySelector('[data-slot="card-title"]')?.textContent.trim() === "Draft Details",
@@ -320,6 +328,11 @@ function isMatchPageRendered() {
  * What is missing or doubled in an extracted match, as readable phrases -- empty when
  * it is whole. The extractor returns nulls and empty lists rather than throwing, so
  * without this a half-read page would pass for a successful scrape.
+ *
+ * A match with no draft or no games -- a forfeit, a blind-pick format, a match not
+ * yet played -- fails here too: the record endpoint needs a complete draft
+ * (`PLAYED_HERO_NOT_DRAFTED`) and points come from games, so there is nothing an
+ * import could pre-fill that the admin would not have to re-type anyway.
  */
 export function matchProblems({ sideA, sideB, games }) {
   const problems = [];
@@ -332,39 +345,88 @@ export function matchProblems({ sideA, sideB, games }) {
   } else if (games.length === 0 || games.length !== sideA.score + sideB.score) {
     problems.push(`${games.length} games read for a ${sideA.score}-${sideB.score} score`);
   }
+
+  // Per game: both heroes read, and exactly one winner -- there is no draw.
+  const wins = { sideA: 0, sideB: 0 };
+  for (const [i, game] of games.entries()) {
+    const label = `game ${game.gameIndex ?? i + 1}`;
+    const missingHero = ["sideA", "sideB"].filter((s) => !game[s]?.heroName);
+    if (missingHero.length > 0) {
+      problems.push(`${label} has no hero for ${missingHero.map(sideName).join(" or ")}`);
+    }
+    const winners = ["sideA", "sideB"].filter((s) => game[s]?.isWinner);
+    if (winners.length !== 1) {
+      problems.push(`${label} has ${winners.length === 0 ? "no winner" : "two winners"}`);
+    }
+    for (const s of winners) wins[s]++;
+  }
+  // Each side has to have won the games its score says it did. Only worth saying when
+  // the count and every game's winner were read: otherwise it repeats a problem above.
+  const gamesAreSound = !problems.some((p) => /games read|winner|score is missing/.test(p));
+  if (gamesAreSound && (wins.sideA !== sideA.score || wins.sideB !== sideB.score)) {
+    problems.push(
+      `the games read are won ${wins.sideA}-${wins.sideB}, the score says ${sideA.score}-${sideB.score}`,
+    );
+  }
   return problems;
 }
 
+function sideName(key) {
+  return key === "sideA" ? "side A" : "side B";
+}
+
 /**
- * Time allowed for one scrape. Kept under the backend's 90s `SCRAPE_TIMEOUT`, so a
- * page that never finishes is reported as this script's own error rather than as an
- * unreachable scraper.
+ * Time allowed for one scrape, from the moment it is asked for. Kept under the
+ * backend's 90s `SCRAPE_TIMEOUT`, so a page that never finishes is reported as this
+ * script's own error rather than as an unreachable scraper. `server.mjs` starts the
+ * clock when the request *arrives*, so time spent queued behind another import or
+ * launching the browser counts against it too.
  */
-const SCRAPE_BUDGET_MS = 75_000;
+export const SCRAPE_BUDGET_MS = 75_000;
+
+/**
+ * How long a page that has finished streaming gets to show its draft and games. Both
+ * are server-rendered, so once `isMatchPageStreamed` holds they are normally already
+ * there; the grace only covers the last DOM moves on a slow CPU. Past it, the page is
+ * read as it is and `matchProblems` names what it lacks.
+ */
+const CONTENT_GRACE_MS = 10_000;
 
 /**
  * Scrapes one match detail page with an already-open Playwright page. Exported so
  * `server.mjs` can drive it request-by-request against a long-lived browser instead
  * of launching one per scrape; `run()` below is still the CLI's own caller.
  *
- * Throws rather than returning a partial match.
+ * `deadline` (epoch ms) defaults to `SCRAPE_BUDGET_MS` from now. Throws rather than
+ * returning a partial match.
  */
-export async function scrapeOne(page, url) {
-  const deadline = Date.now() + SCRAPE_BUDGET_MS;
-  await politeGoto(page, url);
+export async function scrapeOne(page, url, { deadline = Date.now() + SCRAPE_BUDGET_MS } = {}) {
+  // Never 0, which Playwright reads as "no timeout".
+  const remaining = (cap = Infinity) => Math.max(Math.min(deadline - Date.now(), cap), 1);
+
   try {
-    await page.waitForFunction(isMatchPageRendered, null, {
-      // Never 0, which Playwright reads as "no timeout".
-      timeout: Math.max(deadline - Date.now(), 1),
+    await politeGoto(page, url, { timeout: remaining() });
+    await page.waitForFunction(isMatchPageStreamed, null, {
+      timeout: remaining(),
       polling: 250,
     });
   } catch (err) {
     if (err.name !== "TimeoutError") throw err;
     throw new Error(
-      "the match page did not finish rendering in time " +
-        "(an overloaded scraper host, an unfinished match, or changed page markup)",
+      "the match page did not finish loading in time " +
+        "(an overloaded scraper host, or changed page markup)",
     );
   }
+  try {
+    await page.waitForFunction(hasMatchContent, null, {
+      timeout: remaining(CONTENT_GRACE_MS),
+      polling: 250,
+    });
+  } catch (err) {
+    if (err.name !== "TimeoutError") throw err;
+    // Read it anyway: matchProblems says what is missing better than a timeout would.
+  }
+
   const data = await page.evaluate(extractMatchDetail);
   const problems = matchProblems(data);
   if (problems.length > 0) {

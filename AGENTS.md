@@ -876,8 +876,9 @@ needs to reach it now.
 
 `.github/workflows/scraper-deploy.yml` builds and publishes the `tabletopleague-scraper` sidecar
 image on its own, decoupled from `backend-deploy.yml` so publishing a scraper change doesn't also
-trigger an unconditional SSH redeploy of the backend. It has no test job of its own — the sidecar has
-no test script, and `backend-ci.yml` exercises the backend that calls it, not the scraper itself.
+trigger an unconditional SSH redeploy of the backend. It has no test job of its own: the sidecar's
+`npm test` (`scrape-match.test.mjs`, the completeness check `scrapeOne` throws on) is run by hand, and
+`backend-ci.yml` exercises the backend that calls it, not the scraper itself.
 
 `.github/workflows/frontend-ci.yml` runs on `frontend/**` changes — `npm ci`, `npm run lint`,
 `npm run type-check`, `npm test` (vitest) — as that side's merge gate; it does not build or deploy

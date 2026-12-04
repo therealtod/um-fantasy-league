@@ -4,9 +4,10 @@
  * backend can import a match by URL instead of an operator running the CLI and
  * pasting JSON.
  *
- * It exists as a separate Node process for one reason: tabletopleague.com is
- * client-rendered Next.js, so reading a match needs a real browser (see the
- * README's "Why a headless browser, not curl"). The backend has no headless
+ * It exists as a separate Node process for one reason: a tabletopleague.com match
+ * page streams in behind placeholders and renders its date client-side, so
+ * reading one needs a real browser (see the README's "Why a headless browser,
+ * not curl"). The backend has no headless
  * browser, and running a real browser is a different deployment shape
  * entirely from the backend's own runtime image -- so the browser lives
  * here and the backend talks to it over HTTP.
@@ -19,7 +20,9 @@
  *
  * Routes:
  *   GET  /health         -> {"status":"UP"}
- *   POST /scrape/match   {"url": "..."} -> the scrapeOne() result verbatim
+ *   POST /scrape/match   {"url": "..."} -> the scrapeOne() result verbatim;
+ *                        502 {"error"} if the page could not be read whole,
+ *                        503 {"error"} if other imports used up its time
  *
  * Environment:
  *   SCRAPER_HOST   bind address (default 127.0.0.1 -- loopback, not the world)
@@ -30,7 +33,7 @@
 import { createServer } from "node:http";
 import { chromium } from "playwright";
 import { SITE_ORIGIN, sleep } from "./lib.mjs";
-import { scrapeOne } from "./scrape-match.mjs";
+import { SCRAPE_BUDGET_MS, scrapeOne } from "./scrape-match.mjs";
 
 const HOST = process.env.SCRAPER_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.SCRAPER_PORT ?? 3000);
@@ -113,18 +116,48 @@ function enqueue(task) {
   return run;
 }
 
-async function scrapeQueued(url) {
+/**
+ * Least time worth starting a scrape with. A healthy host reads a match in a few
+ * seconds; a starved one needs far longer, and starting with less than this mostly
+ * just costs the site a page load whose result arrives after the caller gave up.
+ */
+const MIN_SCRAPE_MS = 20_000;
+
+/** The scraper is busy rather than broken: answered with 503, not 502. */
+class ScraperBusyError extends Error {}
+
+/**
+ * `deadline` is when the caller's budget runs out (epoch ms), counted from the
+ * request's arrival -- so the queue, the politeness delay and a cold browser
+ * launch all spend it. `signal` aborts once the caller has hung up: a scrape
+ * still queued is skipped, and one in progress has its page closed, rather than
+ * either holding the one-at-a-time queue for a response nobody will read.
+ */
+async function scrapeQueued(url, { deadline, signal }) {
   return enqueue(async () => {
+    const gaveUp = () => new ScraperBusyError("the caller gave up while this scrape was queued");
+    if (signal.aborted) throw gaveUp();
     const sinceLast = Date.now() - lastScrapeEndedAt;
     if (lastScrapeEndedAt > 0 && sinceLast < DELAY_MS) {
       await sleep(DELAY_MS - sinceLast);
     }
+    if (signal.aborted) throw gaveUp();
     const browser = await getBrowser();
+    const left = deadline - Date.now();
+    if (left < MIN_SCRAPE_MS) {
+      throw new ScraperBusyError(
+        `the scraper spent ${Math.round((SCRAPE_BUDGET_MS - left) / 1000)}s ` +
+          "busy with another import before it could start this one -- try again",
+      );
+    }
     const page = await browser.newPage();
+    const closePage = () => page.close().catch(() => {});
+    signal.addEventListener("abort", closePage, { once: true });
     try {
-      return await scrapeOne(page, url);
+      return await scrapeOne(page, url, { deadline });
     } finally {
-      await page.close().catch(() => {});
+      signal.removeEventListener("abort", closePage);
+      await closePage();
       lastScrapeEndedAt = Date.now();
     }
   });
@@ -160,6 +193,8 @@ function readBody(req) {
 }
 
 const server = createServer(async (req, res) => {
+  // The budget runs from arrival: see scrapeQueued.
+  const deadline = Date.now() + SCRAPE_BUDGET_MS;
   const path = (req.url ?? "/").split("?")[0];
 
   if (req.method === "GET" && path === "/health") {
@@ -186,16 +221,25 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // Closed before we finished writing: the caller (the backend, past its own
+  // timeout) has hung up.
+  const hungUp = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) hungUp.abort();
+  });
+
   try {
     console.log(`scraping ${url}`);
-    const result = await scrapeQueued(url);
+    const result = await scrapeQueued(url, { deadline, signal: hungUp.signal });
     sendJson(res, 200, result);
   } catch (err) {
-    // A scrape failure is almost always selector drift or a page that never
-    // settled -- surface the message so the backend can name it to the admin
+    // A page that never finished loading, a match read incomplete, or selector
+    // drift -- surface the message so the backend can name it to the admin
     // rather than reporting a bare 500.
-    console.error(`scrape failed for ${url}:`, err);
-    sendJson(res, 502, { error: `scrape failed: ${err.message}` });
+    console.error(`scrape failed for ${url}:`, err.message);
+    if (res.destroyed) return;
+    const status = err instanceof ScraperBusyError ? 503 : 502;
+    sendJson(res, status, { error: `scrape failed: ${err.message}` });
   }
 });
 

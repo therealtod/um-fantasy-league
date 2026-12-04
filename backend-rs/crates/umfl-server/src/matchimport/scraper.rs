@@ -24,10 +24,12 @@ use umfl_domain::DomainError;
 
 use crate::error::ApiResult;
 
-/// How long to wait for one scrape. Generous on purpose: the sidecar loads a
-/// client-rendered page and waits for network idle, which its own `politeGoto`
-/// caps at 60s, and it may sit behind that service's politeness delay if
-/// another import is already running.
+/// How long to wait for one scrape. Generous on purpose: the sidecar waits for
+/// a streamed page to finish rendering, and may sit behind its politeness delay
+/// and another import already running. It answers within its own 75s budget,
+/// counted from the request's arrival (`SCRAPE_BUDGET_MS` in
+/// `tools/tabletopleague-scraper/scrape-match.mjs`) -- keep this above that, so
+/// a slow scrape is reported in the sidecar's words, not as `unreachable`.
 const SCRAPE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Short: either the sidecar is listening or it is not, and "not running"

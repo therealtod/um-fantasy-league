@@ -25,9 +25,13 @@ scripts use Playwright (Chromium) to actually render the page and read the DOM.
 
 A quiet network does not mean the page is finished: on a CPU-starved host the browser pauses long
 enough part-way through to look idle. So `scrapeOne` also waits until the streaming placeholders are
-gone and the date and match cards are there, then checks that both players, their picks and as many
-games as the score implies were read. Anything less is an error (`502` from the server), never a
-partial match. In `--from-list` mode such a match is listed under `failed` and the batch carries on.
+gone and the date has rendered, gives the draft and game cards a short grace to appear, then checks
+that both players, their picks, as many games as the score implies, both heroes and exactly one
+winner per game were read, and that the winners add up to the score. Anything less is an error
+(`502` from the server), never a partial match; a page that has finished loading without a draft or
+games (a forfeit, an unplayed match) fails in seconds rather than sitting out the time budget. In
+`--from-list` mode such a match is listed under `failed` and the batch carries on.
+`npm test` covers that completeness check (`scrape-match.test.mjs`).
 
 ## Why two scripts instead of one
 
@@ -129,7 +133,7 @@ npm run serve                                    # http://127.0.0.1:3000
 | Route | Body | Returns |
 |---|---|---|
 | `GET /health` | — | `{"status":"UP"}` |
-| `POST /scrape/match` | `{"url": "<match detail url>"}` | The `scrape-match.mjs` payload, or `{"error": "..."}` |
+| `POST /scrape/match` | `{"url": "<match detail url>"}` | The `scrape-match.mjs` payload; `502 {"error": "..."}` if the page could not be read whole; `503 {"error": "..."}` if queued imports used up its time |
 
 | Environment | Default | Meaning |
 |---|---|---|
@@ -144,6 +148,11 @@ Differences from the CLI, all of them about being a long-lived service rather th
 - **Requests are queued, never concurrent**, with `SCRAPER_DELAY_MS` enforced between them — the same
   sequential-and-polite behaviour `--delay-ms` gives the CLI, for the same reason (see Scope and
   etiquette above). Concurrent tabs would also multiply the container's memory footprint.
+- **Each request has 75s from its arrival**, under the backend's 90s timeout, and the queue, the
+  delay and a cold browser launch all spend it. A request left with under 20s by the time its turn
+  comes answers `503` without loading the page, so the admin reads "busy, try again" rather than
+  the backend's "scraper not reachable". A request whose caller has hung up is skipped if still
+  queued and has its page closed if running, so an abandoned import never holds the queue.
 - **The URL is validated before it is fetched**: host must be `www.tabletopleague.com` and the path
   must look like `/o/<org>/<competition>/matches/<id>`. The CLI's "only public match pages" etiquette
   is a convention an operator follows; a server that takes a URL from a caller would otherwise be a
