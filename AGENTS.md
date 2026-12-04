@@ -117,6 +117,10 @@ database) has to be re-run and its `.sqlx/` output committed before any commit t
 `sqlx::query!`/`query_as!` call — forgetting it still compiles locally (there's a live database to
 check against) and only breaks the image build and CI's `--check` step, since both compile entirely
 offline against the committed `.sqlx/` cache, with no live database to fall back on if it's stale.
+Run it against an **analyzed** database (`psql -c analyze` after a fresh migrate): sqlx infers an
+outer join's nullability from the query plan, so a half-analyzed one — `heroes` auto-analyzed,
+`tournament_heroes` not — rewrites `heroes::query`'s left-join metadata with no query having changed.
+CI's check analyzes its database up front for the same reason.
 
 ## Profiles
 

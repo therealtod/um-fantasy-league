@@ -72,8 +72,16 @@ jobs:
       # `prepare --check` re-derives the metadata from a live database and
       # diffs it against the committed `.sqlx/`, so this step -- and only this
       # one -- gets the `postgres` service above, migrated by the same Flyway
-      # image every environment applies. Schema only: `db/seed` is data, and
-      # query metadata is derived from the schema alone.
+      # image every environment applies. Schema only: `db/seed` is data.
+      #
+      # Then ANALYZE every table. sqlx infers an outer join's nullability from
+      # the query *plan*, and the plan follows table statistics: left to
+      # autovacuum, `heroes` (filled by V2) gets analyzed a minute in while the
+      # empty `tournament_heroes` never does, the planner switches to a
+      # memoized nested loop, and the check flips on one query depending on
+      # whether autovacuum got there first. Analyzed up front, nothing is left
+      # for autovacuum to change -- and the plan is the one a dev database,
+      # every table long since analyzed, gives `cargo sqlx prepare`.
       - name: Migrate the metadata database
         run: |
           docker build -q -t umfl-migrator -f ../db/Dockerfile ../db
@@ -83,6 +91,8 @@ jobs:
             -e FLYWAY_LOCATIONS=filesystem:/flyway/sql/migration \
             -e FLYWAY_CONNECT_RETRIES=10 \
             umfl-migrator
+          docker run --rm --network host -e PGPASSWORD=umfl postgres:17-alpine \
+            psql -h localhost -U umfl -d umfl -c analyze
 
       - name: Check the offline query metadata is current
         env:
